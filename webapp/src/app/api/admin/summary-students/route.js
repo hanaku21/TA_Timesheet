@@ -5,6 +5,7 @@ import { getActiveTerm } from "@/lib/term";
 import { entryCost } from "@/lib/calc";
 import { selectAll } from "@/lib/selectAll";
 import { readSignatories } from "@/lib/signatories";
+import { computeClaims, loadFrozenMap } from "@/lib/scholarshipClaims";
 import { buildStudentSummaryWorkbook, monthRange } from "@/lib/buildStudentSummaryXlsx";
 
 export const runtime = "nodejs";
@@ -39,28 +40,18 @@ export async function GET(req) {
   if (entriesRes.error) return NextResponse.json({ error: entriesRes.error.message }, { status: 500 });
   if (subsRes.error) return NextResponse.json({ error: "submissions: " + subsRes.error.message }, { status: 500 });
 
-  // frozen snapshots (optional column, migration 007)
-  let frozenList = [];
-  try {
-    const { data } = await supabase
-      .from("submissions").select("user_id, section_id, month, frozen_rows")
-      .eq("term", term).not("frozen_rows", "is", null);
-    frozenList = data || [];
-  } catch { frozenList = []; }
-
   const kv = Object.fromEntries((cfgRes.data || []).map((x) => [x.key, x.value]));
   const RATE = Number(kv.scholarship_rate) || 50;
   const round2 = (n) => Math.round(n * 100) / 100;
-  const roundHalf = (n) => Math.round(n * 2) / 2;
 
   const entries = (entriesRes.data || []).filter((e) => e.user && e.section);
   const confirmed = new Set((subsRes.data || []).map((x) => `${x.user_id}|${x.section_id}|${x.month}`));
-  const frozenMoney = {};
-  frozenList.forEach((x) => {
-    if (Array.isArray(x.frozen_rows) && x.frozen_rows.length) {
-      frozenMoney[`${x.user_id}|${x.section_id}|${x.month}`] = round2(x.frozen_rows.reduce((a, r) => a + Number(r.money || 0), 0));
-    }
-  });
+  // ทุน ป.ตรี: ยอดเบิก per (user, section, month) — shared rule (lib/scholarshipClaims)
+  const claims = computeClaims(
+    entries.map((e) => ({ uid: e.user.id, sid: e.section.id, month: e.work_date.slice(0, 7), cost: entryCost(e.section, e) })),
+    await loadFrozenMap(supabase, term),
+    RATE
+  );
 
   // pool cost per (user, section, month) — confirmed units only
   const pool = {}; // key -> { user, cost }
@@ -80,9 +71,7 @@ export async function GET(req) {
   Object.entries(pool).forEach(([key, p]) => {
     const u = p.user;
     const isSch = u.employment_type === "SCHOLARSHIP";
-    const money = isSch
-      ? (frozenMoney[key] != null ? frozenMoney[key] : round2(roundHalf(p.billedHours) * RATE))
-      : p.cost;
+    const money = isSch ? (claims[key]?.money ?? 0) : p.cost;
     if (!byUser[u.id]) byUser[u.id] = { user: u, byMonth: {}, tors: new Set() };
     byUser[u.id].byMonth[p.month] = round2((byUser[u.id].byMonth[p.month] || 0) + money);
     if (p.tor) byUser[u.id].tors.add(p.tor);

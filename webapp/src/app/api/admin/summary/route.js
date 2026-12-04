@@ -7,6 +7,7 @@ import { selectAll } from "@/lib/selectAll";
 import { EMP_LABELS } from "@/lib/constants";
 import { buildCostSummaryWorkbook } from "@/lib/buildCostSummaryXlsx";
 import { readSignatories } from "@/lib/signatories";
+import { computeClaims, loadFrozenMap } from "@/lib/scholarshipClaims";
 
 export const runtime = "nodejs";
 
@@ -55,16 +56,6 @@ export async function GET(req) {
   if (entriesRes.error) return NextResponse.json({ error: entriesRes.error.message }, { status: 500 });
   if (subsRes.error) return NextResponse.json({ error: "submissions: " + subsRes.error.message }, { status: 500 });
 
-  // frozen_rows (migration 007) is optional — fetch separately so a missing
-  // column can't blank out the confirmed list.
-  let frozenList = [];
-  try {
-    const { data } = await supabase
-      .from("submissions").select("user_id, section_id, frozen_rows")
-      .eq("term", term).eq("month", month).not("frozen_rows", "is", null);
-    frozenList = data || [];
-  } catch { frozenList = []; }
-
   let rows = (entriesRes.data || []).sort((a, b) => a.work_date.localeCompare(b.work_date) || a.id - b.id);
   if (curriculum) rows = rows.filter((r) => String(r.section?.curriculum_id) === String(curriculum));
   if (type) rows = rows.filter((r) => r.user?.employment_type === type);
@@ -73,32 +64,37 @@ export async function GET(req) {
   const kv = Object.fromEntries((cfgRes.data || []).map((x) => [x.key, x.value]));
   const RATE = Number(kv.scholarship_rate) || 50;
   const round2 = (n) => Math.round(n * 100) / 100;
-  const roundHalf = (n) => Math.round(n * 2) / 2;
 
   const confirmed = new Set((subsRes.data || []).map((x) => `${x.user_id}|${x.section_id}`));
-  const frozenBy = {};
-  frozenList.forEach((x) => {
-    if (Array.isArray(x.frozen_rows) && x.frozen_rows.length) {
-      frozenBy[`${x.user_id}|${x.section_id}`] = {
-        hours: round2(x.frozen_rows.reduce((a, r) => a + Number(r.hours || 0), 0)),
-        money: round2(x.frozen_rows.reduce((a, r) => a + Number(r.money || 0), 0)),
-      };
-    }
-  });
   // Only units the TA (or admin) has confirmed for this month are included.
   rows = rows.filter((r) => confirmed.has(`${r.user?.id}|${r.section?.id}`));
 
-  const poolBy = {};
+  // ทุน ป.ตรี: ยอดเบิก of every (user, section, month) of the term — the same rule as every
+  // other screen (nearest 0.5 h per month, the latest month settles the term rounded down,
+  // confirmed months keep their frozen amount).
+  const termEntRes = await selectAll(() =>
+    supabase
+      .from("timesheet_entries")
+      .select("id, user_id, section_id, work_date, hours, section:sections ( start_time, end_time, rate )")
+      .eq("semester", term)
+  );
+  const termEntries = (termEntRes.data || []).filter((e) => e.section);
+  const claims = computeClaims(
+    termEntries.map((e) => ({ uid: e.user_id, sid: e.section_id, month: e.work_date.slice(0, 7), cost: entryCost(e.section, e) })),
+    await loadFrozenMap(supabase, term),
+    RATE
+  );
+  const converted = {};
   rows.forEach((r) => {
     if (r.user?.employment_type !== "SCHOLARSHIP") return;
     const key = `${r.user.id}|${r.section?.id}`;
-    poolBy[key] = round2((poolBy[key] || 0) + round2(entryCost(r.section, r) / RATE));
+    const c = claims[`${key}|${month}`];
+    if (c) converted[key] = { hours: c.hours, money: c.money };
   });
-  const converted = {};
-  Object.keys(poolBy).forEach((key) => {
-    if (frozenBy[key]) { converted[key] = frozenBy[key]; return; }
-    const hours = roundHalf(poolBy[key]);
-    converted[key] = { hours, money: round2(hours * RATE) };
+  const claimBySection = {}; // sid -> money claimed over the whole term
+  Object.entries(claims).forEach(([key, c]) => {
+    const sid = key.split("|")[1];
+    claimBySection[sid] = round2((claimBySection[sid] || 0) + c.money);
   });
 
   // ---- budget (whole term) for EVERY section assigned to TAs of the selected type/curriculum ----
@@ -118,20 +114,10 @@ export async function GET(req) {
     assigns.forEach((a) => { if (!secType[a.section.id]) secType[a.section.id] = a.user.employment_type; });
     const sectionIds = Object.keys(secType).map(Number);
     if (sectionIds.length) {
-      const termEntRes = await selectAll(() =>
-        supabase
-          .from("timesheet_entries")
-          .select("id, section_id, hours, section:sections ( start_time, end_time, rate )")
-          .eq("semester", term)
-          .in("section_id", sectionIds)
-      );
       const used = {};
-      const billed = {};
-      (termEntRes.data || []).forEach((e) => {
-        if (!e.section) return;
-        const c = entryCost(e.section, e);
-        used[e.section_id] = round2((used[e.section_id] || 0) + c);
-        billed[e.section_id] = round2((billed[e.section_id] || 0) + round2(c / RATE));
+      termEntries.forEach((e) => {
+        if (!secType[e.section_id]) return;
+        used[e.section_id] = round2((used[e.section_id] || 0) + entryCost(e.section, e));
       });
       assigns.forEach((a) => {
         const sec = a.section;
@@ -139,7 +125,7 @@ export async function GET(req) {
         const emp = secType[sec.id];
         const budget = sec.expected_cost == null ? null : Number(sec.expected_cost);
         // ทุน ป.ตรี -> "ใช้ไป" is the claimable amount (converted), other types = real cost
-        const u = emp === "SCHOLARSHIP" ? round2(roundHalf(billed[sec.id] || 0) * RATE) : (used[sec.id] || 0);
+        const u = emp === "SCHOLARSHIP" ? (claimBySection[sec.id] || 0) : (used[sec.id] || 0);
         budgets[sec.id] = { budget, used: u, remaining: budget == null ? null : round2(budget - u) };
         const t = termBudgetByType[emp] || (termBudgetByType[emp] = { budget: 0, used: 0, remaining: 0 });
         t.used = round2(t.used + u);

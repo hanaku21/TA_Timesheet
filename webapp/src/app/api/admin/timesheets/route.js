@@ -4,6 +4,7 @@ import { getSession } from "@/lib/auth";
 import { getActiveTerm } from "@/lib/term";
 import { entryCost } from "@/lib/calc";
 import { selectAll } from "@/lib/selectAll";
+import { computeClaims, loadFrozenMap } from "@/lib/scholarshipClaims";
 
 // GET /api/admin/timesheets?month=YYYY-MM&curriculum=<id>&type=<emp>&term=<code>
 // Returns all timesheet entries for the month + term with user + section context.
@@ -62,7 +63,7 @@ export async function GET(req) {
     selectAll(() =>
       supabase
         .from("timesheet_entries")
-        .select("id, section_id, work_date, hours, section:sections ( start_time, end_time, rate )")
+        .select("id, user_id, section_id, work_date, hours, section:sections ( start_time, end_time, rate )")
         .eq("semester", term)
     ),
   ]);
@@ -101,27 +102,36 @@ export async function GET(req) {
   // ---- Budget per assigned section: expected_cost vs. used (whole term) + this month ----
   const kv = Object.fromEntries((cfgRes.data || []).map((s) => [s.key, s.value]));
   const RATE = Number(kv.scholarship_rate) || 50;
-  const roundHalf = (n) => Math.round(n * 2) / 2;
-  // ทุน ป.ตรี: "ยอดเบิกจริง" = pooled (money / RATE) rounded to 0.5 h, × RATE
-  const toClaim = (billedHours) => round2(roundHalf(billedHours) * RATE);
 
   const usedBySection = {};   // sid -> real cost over the whole term
   const monthBySection = {};  // sid -> real cost in the selected month
-  const billedBySection = {}; // sid -> pooled billed hours (scholarship conversion), whole term
-  const billedMonthBySection = {};
   const daysBySection = {};
+  const claimEntries = [];    // every entry of the term, for the scholarship claim rule
   (termEntriesRes.data || []).forEach((e) => {
     if (!e.section) return;
     const c = entryCost(e.section, e);
-    const bh = round2(c / RATE);
     usedBySection[e.section_id] = round2((usedBySection[e.section_id] || 0) + c);
-    billedBySection[e.section_id] = round2((billedBySection[e.section_id] || 0) + bh);
     daysBySection[e.section_id] = (daysBySection[e.section_id] || 0) + 1;
     if (e.work_date >= monthStart && e.work_date <= monthEnd) {
       monthBySection[e.section_id] = round2((monthBySection[e.section_id] || 0) + c);
-      billedMonthBySection[e.section_id] = round2((billedMonthBySection[e.section_id] || 0) + bh);
     }
+    claimEntries.push({ uid: e.user_id, sid: e.section_id, month: e.work_date.slice(0, 7), cost: c });
   });
+
+  // ทุน ป.ตรี: ยอดเบิก per (user, section, month) — nearest 0.5 h per month, the latest month
+  // settles the term rounded down, confirmed months keep their frozen amount.
+  const claims = computeClaims(claimEntries, await loadFrozenMap(supabase, term), RATE);
+  const claimBySection = {};      // sid -> money claimed over the whole term
+  const claimMonthBySection = {}; // sid -> money claimed in the selected month
+  const claimCtx = {};            // "uid|sid" -> { months: { "YYYY-MM": { real, money } } } (day-editor preview)
+  Object.entries(claims).forEach(([key, c]) => {
+    const [uid, sid, m] = key.split("|");
+    claimBySection[sid] = round2((claimBySection[sid] || 0) + c.money);
+    if (m === month) claimMonthBySection[sid] = round2((claimMonthBySection[sid] || 0) + c.money);
+    const ctx = claimCtx[`${uid}|${sid}`] || (claimCtx[`${uid}|${sid}`] = { months: {} });
+    ctx.months[m] = { real: c.real, money: c.money, frozen: c.frozen };
+  });
+
   const seenSec = new Set();
   const budgets = [];
   (assignsRes.data || []).forEach((a) => {
@@ -133,9 +143,9 @@ export async function GET(req) {
     const budget = sec.expected_cost == null ? null : Number(sec.expected_cost);
     const isSch = u.employment_type === "SCHOLARSHIP";
     const usedReal = usedBySection[sec.id] || 0;
-    // ใช้ไป = ยอดเบิกจริง (ทุน ป.ตรี แปลงที่ RATE บาท/ชม. ปัด 0.5 ชม.; ประเภทอื่น = ชั่วโมงจริง × อัตรา)
-    const used = isSch ? toClaim(billedBySection[sec.id] || 0) : usedReal;
-    const monthUsed = isSch ? toClaim(billedMonthBySection[sec.id] || 0) : (monthBySection[sec.id] || 0);
+    // ใช้ไป = ยอดเบิกจริง (ทุน ป.ตรี = ผลรวมยอดเบิกรายเดือน; ประเภทอื่น = ชั่วโมงจริง × อัตรา)
+    const used = isSch ? (claimBySection[sec.id] || 0) : usedReal;
+    const monthUsed = isSch ? (claimMonthBySection[sec.id] || 0) : (monthBySection[sec.id] || 0);
     budgets.push({
       section_id: sec.id,
       course_code: sec.course?.code || "",
@@ -156,34 +166,14 @@ export async function GET(req) {
     });
   });
 
-  // ---- ทุน ป.ตรี: converted hours + claimable amount per (user|section) ----
-  // The reimbursement converts the real earned money to hours at the scholarship
-  // rate (rounded to 0.5). Use the frozen snapshot when a section is confirmed;
-  // otherwise compute the same total from the entries.
-  const frozenBy = {}; // "uid|sid" -> {hours, money} from the confirmed document
-  (subsRes.data || []).forEach((s) => {
-    if (Array.isArray(s.frozen_rows) && s.frozen_rows.length) {
-      const hours = round2(s.frozen_rows.reduce((a, r) => a + Number(r.hours || 0), 0));
-      const money = round2(s.frozen_rows.reduce((a, r) => a + Number(r.money || 0), 0));
-      frozenBy[`${s.user_id}|${s.section_id}`] = { hours, money };
-    }
-  });
-
-  const poolBy = {}; // "uid|sid" -> pooled billed-hours (money / RATE) for scholarship
-  (entriesRes.data || []).forEach((r) => {
-    if (r.user?.employment_type !== "SCHOLARSHIP") return;
-    const key = `${r.user.id}|${r.section?.id}`;
-    const money = entryCost(r.section, r);
-    poolBy[key] = round2((poolBy[key] || 0) + round2(money / RATE));
-  });
-
+  // ---- ทุน ป.ตรี: hours + amount claimable this month per (user|section) ----
   const converted = {};
-  Object.keys(poolBy).forEach((key) => {
-    if (frozenBy[key]) { converted[key] = frozenBy[key]; return; }
-    const hours = roundHalf(poolBy[key]);
-    converted[key] = { hours, money: round2(hours * RATE) };
+  (entriesRes.data || []).forEach((r) => {
+    if (r.user?.employment_type !== "SCHOLARSHIP" || !r.section) return;
+    const key = `${r.user.id}|${r.section.id}`;
+    const c = claims[`${key}|${month}`];
+    if (c && !converted[key]) converted[key] = { hours: c.hours, money: c.money, settled: c.settled };
   });
-  Object.keys(frozenBy).forEach((key) => { if (!converted[key]) converted[key] = frozenBy[key]; });
 
   return NextResponse.json({
     rows,
@@ -196,6 +186,7 @@ export async function GET(req) {
     budgets, // per assigned section: budget (expected_cost) / used (term) / month / remaining
     converted, // ทุน ป.ตรี: { "uid|sid": { hours, money } } after 50฿/hr conversion
     scholarshipRate: RATE,
+    claimCtx, // ทุน ป.ตรี: per (user|section) real + claimed money of every month of the term
     activeTerm: active.code,
     term,
   });

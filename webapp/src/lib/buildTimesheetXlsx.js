@@ -84,56 +84,81 @@ function buildDisplayRows(user, rows, monthStart, monthEnd, blackouts, cfg) {
     }));
   }
 
-  // ---- pool billed hours per course/section ----
-  const groups = new Map(); // sid -> { section, pool, dates:[] }
+  // ---- ทุน ป.ตรี: Pre Teaching + Support Teaching on the days actually taught ----
+  // Each taught day's money is converted to hours at RATE (50 ฿/h) and split by programme:
+  //   ภาคภาษาไทย (section not 7xx/8xx)  Pre : Support = 1 : 1   (100 ฿ real/h -> Pre 1h + Support 1h)
+  //   ภาคนานาชาติ (section 7xx/8xx)       Pre : Support = 2 : 1   (150 ฿ real/h -> Pre 2h + Support 1h)
+  // Support stays on the taught day. Pre stays there too unless the day would pass MAXH (8 h);
+  // then the day's Pre moves to the day before — or the nearest earlier day of the month with
+  // room that is not a holiday, then the days after — never onto a holiday.
+  // The month's total per section is the settled claim (cfg.poolHours) when supplied, so the
+  // sheet always adds up to ยอดเบิก; any rounding difference is taken from the last taught days.
+  const isIntl = (sec) => /^[78]/.test(String(sec?.section || "").trim());
+  const groups = new Map(); // sid -> [{ sec, date, billed }]
   for (const b of base) {
     const sid = b.sec.id ?? `${b.sec.course?.code || ""}|${b.sec.section || ""}`;
-    if (!groups.has(sid)) groups.set(sid, { section: b.sec, pool: 0, dates: [] });
-    const g = groups.get(sid);
-    g.pool = round2(g.pool + round2(b.money / RATE));
-    g.dates.push(b.work_date);
+    if (!groups.has(sid)) groups.set(sid, []);
+    groups.get(sid).push({ sid, sec: b.sec, date: b.work_date, billed: round2(b.money / RATE) });
+  }
+  const items = []; // { sid, sec, date, pre, sup }
+  for (const [sid, list] of groups) {
+    const sum = round2(list.reduce((a, x) => a + x.billed, 0));
+    const target = cfg?.poolHours && cfg.poolHours[sid] != null ? Number(cfg.poolHours[sid]) : roundHalf(sum);
+    let diff = round2(target - sum);
+    for (let i = list.length - 1; i >= 0 && Math.abs(diff) > 0.0001; i--) {
+      const next = Math.max(0, round2(list[i].billed + diff));
+      diff = round2(diff - (next - list[i].billed));
+      list[i].billed = next;
+    }
+    for (const x of list) {
+      if (x.billed <= 0.0001) continue;
+      const pre = round2(isIntl(x.sec) ? (x.billed * 2) / 3 : x.billed / 2);
+      items.push({ sid, sec: x.sec, date: x.date, pre, sup: round2(x.billed - pre) });
+    }
   }
 
-  // process courses by earliest worked date (deterministic; earlier course claims days first)
-  const sections = [...groups.entries()]
-    .map(([sid, g]) => ({ sid, section: g.section, pool: roundHalf(g.pool), worked: [...new Set(g.dates)].sort() }))
-    .sort((a, b) => (a.worked[0] || "").localeCompare(b.worked[0] || "") || String(a.sid).localeCompare(String(b.sid)));
+  const load = {};   // date -> hours placed
+  const placed = []; // { sid, sec, date, detail, hours }
+  const put = (it, date, detail, hours) => {
+    if (hours <= 0.0001) return;
+    load[date] = round2((load[date] || 0) + hours);
+    const same = placed.find((p) => p.date === date && p.detail === detail && p.sid === it.sid);
+    if (same) same.hours = round2(same.hours + hours);
+    else placed.push({ sid: it.sid, sec: it.sec, date, detail, hours });
+  };
+  items.forEach((it) => put(it, it.date, "Support Teaching", it.sup));
 
   const allDays = enumerateDays(monthStart, monthEnd);
-  const dayHours = {}; // date -> hours allocated (global 8/day cap)
-  const dayOwner = {}; // date -> sid (one course per day)
-  const out = [];
-
-  for (const S of sections) {
-    let pool = S.pool;
-    if (pool <= 0.0001) continue;
-    const curId = S.section.curriculum_id;
-
-    for (const d of candidateOrder(allDays, S.worked)) {
-      if (pool <= 0.0001) break;
-      if (isBlackout(d, curId, blackouts)) continue;
-      if (dayOwner[d] && dayOwner[d] !== S.sid) continue; // 1 day = 1 course
-      const room = round2(MAXH - (dayHours[d] || 0));
-      if (room <= 0.0001) continue;
-      const take = round2(Math.min(room, pool));
-      dayHours[d] = round2((dayHours[d] || 0) + take);
-      dayOwner[d] = S.sid;
-      pool = round2(pool - take);
-      out.push({ section: S.section, work_date: d, hours: take, rate: RATE, money: round2(take * RATE), remark: "" });
-    }
-
-    // safety net: no claimable room left in the month — keep the money correct
-    if (pool > 0.0001) {
-      const d = S.worked[S.worked.length - 1] || monthEnd;
-      out.push({
-        section: S.section, work_date: d, hours: round2(pool),
-        rate: RATE, money: round2(pool * RATE), remark: "(เกินโควตาเดือน)",
-      });
+  const taughtDays = [...new Set(items.map((it) => it.date))].sort();
+  for (const d of taughtDays) {
+    const today = items.filter((it) => it.date === d);
+    const total = round2(today.reduce((a, it) => a + it.pre + it.sup, 0));
+    if (total <= MAXH + 0.0001) { today.forEach((it) => put(it, d, "Pre Teaching", it.pre)); continue; }
+    const idx = allDays.indexOf(d);
+    // earlier days nearest first, then later days nearest first
+    const candidates = [...allDays.slice(0, idx).reverse(), ...allDays.slice(idx + 1)];
+    for (const it of today) {
+      let left = it.pre;
+      for (const c of candidates) {
+        if (left <= 0.0001) break;
+        if (isBlackout(c, it.sec.curriculum_id, blackouts)) continue;
+        const room = round2(MAXH - (load[c] || 0));
+        if (room <= 0.0001) continue;
+        const take = round2(Math.min(room, left));
+        put(it, c, "Pre Teaching", take);
+        left = round2(left - take);
+      }
+      if (left > 0.0001) put(it, d, "Pre Teaching", left); // no room anywhere in the month
     }
   }
 
-  out.sort((a, b) => a.work_date.localeCompare(b.work_date));
-  return out;
+  const ORDER = { "Pre Teaching": 0, "Support Teaching": 1 };
+  return placed
+    .sort((a, b) => a.date.localeCompare(b.date) || ORDER[a.detail] - ORDER[b.detail])
+    .map((p) => ({
+      section: p.sec, work_date: p.date, hours: p.hours, rate: RATE, money: round2(p.hours * RATE),
+      remark: "", detail: p.detail,
+    }));
 }
 
 // Build a monthly reimbursement-form workbook for one user.
@@ -147,7 +172,7 @@ export function computeDisplayRows({ user, rows, month, blackouts = [], payConfi
   const monthEnd = new Date(Date.UTC(yy, mm, 0)).toISOString().slice(0, 10);
   const RATE = payConfig?.rate || SCHOLARSHIP_RATE;
   const MAXH = payConfig?.maxHours || MAX_HOURS_PER_DAY;
-  return buildDisplayRows(user, rows, monthStart, monthEnd, blackouts, { rate: RATE, maxHours: MAXH });
+  return buildDisplayRows(user, rows, monthStart, monthEnd, blackouts, { rate: RATE, maxHours: MAXH, poolHours: payConfig?.poolHours });
 }
 
 export async function buildTimesheetWorkbook({ user, rows, month, blackouts = [], payConfig, displayRows: preRows }) {

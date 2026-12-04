@@ -193,16 +193,31 @@ export default function TimesheetViewer() {
     let next = list.filter((x) => x.d !== selDay);
     if (selDay && Number.isFinite(h) && h > 0) next = [...next, { d: selDay, hours: h }];
     const money = (arr) => Math.round(arr.reduce((a, x) => a + Math.round(x.hours * calRate * 100) / 100, 0) * 100) / 100;
+    // ทุน ป.ตรี ยอดเบิก — same rule as the server (lib/scholarshipClaims): a month that is not the
+    // latest one with entries rounds to the nearest 0.5 h; the latest month gets what is left of
+    // the term's real money after the earlier months' claims, rounded down.
+    const ctxMonths = data.claimCtx?.[`${calFor.uid}|${calFor.section?.id}`]?.months || {};
+    const earlier = Object.keys(ctxMonths).filter((m) => m < month);
+    const laterExists = Object.keys(ctxMonths).some((m) => m > month);
+    const realEarlier = earlier.reduce((a, m) => a + (ctxMonths[m].real || 0), 0);
+    const claimedEarlier = earlier.reduce((a, m) => a + (ctxMonths[m].money || 0), 0);
     const conv = (arr) => {
-      const billed = arr.reduce((a, x) => Math.round((a + Math.round((Math.round(x.hours * calRate * 100) / 100) / schRate * 100) / 100) * 100) / 100, 0);
-      const hh = Math.round(billed * 2) / 2;
+      if (arr.length === 0) return { hours: 0, money: 0 };
+      let hh;
+      if (laterExists) {
+        const billed = arr.reduce((a, x) => Math.round((a + Math.round((Math.round(x.hours * calRate * 100) / 100) / schRate * 100) / 100) * 100) / 100, 0);
+        hh = Math.round(billed * 2) / 2;
+      } else {
+        const left = Math.round((realEarlier + money(arr) - claimedEarlier) * 100) / 100;
+        hh = Math.max(0, Math.floor((left / schRate) * 2 + 1e-9) / 2);
+      }
       return { hours: hh, money: Math.round(hh * schRate * 100) / 100 };
     };
     return {
       cur: { ...cur, hours: Math.round(cur.hours * 100) / 100, money: money(list), conv: conv(list) },
       next: { days: next.length, hours: Math.round(next.reduce((a, x) => a + x.hours, 0) * 100) / 100, money: money(next), conv: conv(next) },
     };
-  }, [calFor, calDates, selDay, hoursInput, calRate, schRate]);
+  }, [calFor, calDates, selDay, hoursInput, calRate, schRate, data.claimCtx, month]);
   async function saveDay(mode) {
     if (!calFor || !selDay) return;
     const cur = calDates[selDay];
@@ -570,7 +585,7 @@ export default function TimesheetViewer() {
             })()}
 
             <div className="overflow-x-auto">
-              <table className="w-full min-w-[900px] text-sm">
+              <table className="w-full min-w-[720px] text-sm">
                 <thead>
                   <tr className="bg-brand-light text-left text-xs font-bold text-slate-700">
                     <th className="px-3 py-2">วิชา</th>
@@ -578,9 +593,6 @@ export default function TimesheetViewer() {
                     <th className="px-3 py-2">ประเภท</th>
                     <th className="px-3 py-2 text-right">ชั่วโมง</th>
                     <th className="px-3 py-2 text-right">ยอดเงิน (บาท)</th>
-                    <th className="px-3 py-2 text-right">งบเต็ม (ทั้งเทอม)</th>
-                    <th className="px-3 py-2 text-right">ใช้ไป (ทั้งเทอม)</th>
-                    <th className="px-3 py-2 text-right">คงเหลือ</th>
                     {isSch && <th className="px-3 py-2 text-right">ชม. เบิกได้ ({schRate}฿)</th>}
                     {isSch && <th className="px-3 py-2 text-right">ยอดเบิก (บาท)</th>}
                     <th className="px-3 py-2 text-right">ยืนยันข้อมูล</th>
@@ -609,23 +621,6 @@ export default function TimesheetViewer() {
                       </td>
                       <td className="px-3 py-2 text-right text-slate-600">{hours}</td>
                       <td className="px-3 py-2 text-right font-medium text-emerald-700">{thb(cost)}</td>
-                      {(() => {
-                        const b = budgetBySection[section?.id];
-                        if (!b) return <><td className="px-3 py-2 text-right text-slate-400">—</td><td className="px-3 py-2 text-right text-slate-400">—</td><td className="px-3 py-2 text-right text-slate-400">—</td></>;
-                        const over = b.remaining != null && b.remaining < -1e-6;
-                        const low = !over && b.budget > 0 && b.remaining / b.budget < 0.1;
-                        return (
-                          <>
-                            <td className="px-3 py-2 text-right text-slate-600">
-                              {b.budget == null ? <span className="text-slate-400">—</span> : thb(b.budget)}
-                            </td>
-                            <td className="px-3 py-2 text-right text-slate-600" title={`${b.days} วัน`}>{thb(b.used)}</td>
-                            <td className={`px-3 py-2 text-right font-semibold ${over ? "text-red-600" : low ? "text-amber-600" : "text-slate-700"}`}>
-                              {b.remaining == null ? <span className="font-normal text-slate-400">—</span> : thb(b.remaining)}
-                            </td>
-                          </>
-                        );
-                      })()}
                       {isSch && <td className="px-3 py-2 text-right font-medium text-amber-700">{convOf(uid, section?.id)?.hours ?? "—"}</td>}
                       {isSch && <td className="px-3 py-2 text-right font-medium text-amber-700">{convOf(uid, section?.id) ? thb(convOf(uid, section?.id).money) : "—"}</td>}
                       <td className="px-3 py-2 text-right whitespace-nowrap">
@@ -667,9 +662,6 @@ export default function TimesheetViewer() {
                     <td className="px-3 py-2" colSpan={3}>รวม {secs.length} วิชา/ตอน</td>
                     <td className="px-3 py-2 text-right">{sumHours(g.entries)}</td>
                     <td className="px-3 py-2 text-right text-emerald-700">{thb(sumCost(g.entries))}</td>
-                    <td className="px-3 py-2 text-right text-slate-600">{budgetByUser[uid] ? thb(budgetByUser[uid].budget) : "—"}</td>
-                    <td className="px-3 py-2 text-right text-slate-600">{budgetByUser[uid] ? thb(budgetByUser[uid].used) : "—"}</td>
-                    <td className={`px-3 py-2 text-right ${budgetByUser[uid]?.remaining < 0 ? "text-red-600" : "text-slate-700"}`}>{budgetByUser[uid] ? thb(budgetByUser[uid].remaining) : "—"}</td>
                     {isSch && <td className="px-3 py-2 text-right text-amber-700">{convTotals.hours}</td>}
                     {isSch && <td className="px-3 py-2 text-right text-amber-700">{thb(convTotals.money)}</td>}
                     <td /><td /><td />

@@ -38,7 +38,7 @@ export async function POST(req) {
       .eq("id", user_id)
       .maybeSingle();
     if (user?.employment_type === "SCHOLARSHIP") {
-      const all = await computeUserDisplayRows(supabase, user, term, month);
+      const all = await computeUserDisplayRows(supabase, user, term, month, section_id);
       const frozenRows = all.filter((r) => String(r.section?.id) === String(section_id));
       await supabase
         .from("submissions")

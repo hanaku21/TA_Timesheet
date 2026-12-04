@@ -4,6 +4,7 @@ import { getSession } from "@/lib/auth";
 import { computeDisplayRows } from "@/lib/buildTimesheetXlsx";
 import { formWorkbook, combinedWorkbook } from "@/lib/exportForms";
 import { attachInstructors } from "@/lib/workTimeSheet";
+import { loadUserClaims, poolHoursForMonth } from "@/lib/scholarshipClaims";
 import { getActiveTerm } from "@/lib/term";
 import { fetchFrozenRows, mergeFrozenRows } from "@/lib/frozenRows";
 import { readSignatories } from "@/lib/signatories";
@@ -87,6 +88,10 @@ export async function GET(req) {
 
   // Compute redistributed rows GLOBALLY across all sections (shared day-cap),
   // then swap in any confirmed (frozen) snapshots so their dates don't change.
+  if (user.employment_type === "SCHOLARSHIP") {
+    // term-settled hours per section for this month (rounding carried to the latest month)
+    payConfig.poolHours = poolHoursForMonth(await loadUserClaims(supabase, targetUid, term, payConfig.rate), month);
+  }
   let displayRows = computeDisplayRows({ user, rows: rows || [], month, blackouts: blk, payConfig });
   const frozen = await fetchFrozenRows(supabase, targetUid, term, month);
   displayRows = mergeFrozenRows(displayRows, frozen);

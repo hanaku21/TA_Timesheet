@@ -4,6 +4,7 @@ import { getSupabase } from "@/lib/supabase";
 import { getSession } from "@/lib/auth";
 import { buildTimesheetWorkbook, computeDisplayRows } from "@/lib/buildTimesheetXlsx";
 import { buildWorkTimeSheetWorkbook } from "@/lib/buildWorkTimeSheetXlsx";
+import { loadUserClaims, poolHoursForMonth } from "@/lib/scholarshipClaims";
 import { buildTaRaWorkbook } from "@/lib/buildTaRaXlsx";
 import { getActiveTerm } from "@/lib/term";
 
@@ -76,6 +77,9 @@ export async function GET(req) {
   const payConfig = { rate: Number(kv.scholarship_rate) || 50, maxHours: Number(kv.scholarship_max_hours) || 8 };
 
   // 1) compute redistributed rows GLOBALLY (shared day-cap across all sections)
+  if (user.employment_type === "SCHOLARSHIP") {
+    payConfig.poolHours = poolHoursForMonth(await loadUserClaims(supabase, targetUid, term, payConfig.rate), month);
+  }
   const allRows = computeDisplayRows({ user, rows, month, blackouts, payConfig });
 
   // 2) group by section

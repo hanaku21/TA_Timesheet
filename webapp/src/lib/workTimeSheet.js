@@ -1,5 +1,10 @@
 // "Work time sheet TA Student (CMU Rate)" — layout logic for ทุน ป.ตรี (SCHOLARSHIP).
 //
+// Current layout (computeDisplayRows): rows arrive already labelled "Pre Teaching" /
+// "Support Teaching" on their days and are printed as they are.
+// Legacy layout, still used for months confirmed before the change (their frozen rows
+// carry no label):
+//
 // Each work day's hours (already capped at 8/day and carried over by
 // computeDisplayRows) are laid out into fixed teaching blocks, filled in order:
 //
@@ -88,7 +93,43 @@ export function computeWorkTimeRows(displayRows) {
   const dates = [...byDate.keys()].sort();
 
   for (const date of dates) {
-    const entries = byDate.get(date);
+    const all = byDate.get(date);
+
+    // Rows that already say what they are (Pre Teaching / Support Teaching — the layout used
+    // since Nov 2026): print them as they are, one after another from 08:00, a row that
+    // would run through lunch is cut at 12:00 and continues at 13:00.
+    const labelled = all.filter((e) => e.detail);
+    if (labelled.length) {
+      let cursor = DAY_START;
+      for (const e of labelled) {
+        let left = round2(Number(e.hours || 0));
+        const sec = e.section || {};
+        while (left > EPS) {
+          if (cursor >= LUNCH_START && cursor < LUNCH_END) cursor = LUNCH_END;
+          const beforeLunch = cursor < LUNCH_START ? (LUNCH_START - cursor) / 60 : Infinity;
+          const take = round2(Math.min(left, beforeLunch));
+          const start = Math.round(cursor);
+          const end = Math.round(cursor + take * 60);
+          out.push({
+            work_date: date,
+            dateLabel: fmtDateBE(date),
+            timeIn: fmtTime(start),
+            timeOut: fmtTime(end),
+            hours: take,
+            courseKey: `${sec.course?.code || ""} (${sec.section || ""})`,
+            detail: e.detail,
+            section: sec,
+          });
+          cursor = end;
+          left = round2(left - take);
+        }
+      }
+    }
+
+    // Rows without a label come from documents confirmed under the earlier layout
+    // (Pre 2 / Support 2 / Post 4): keep printing those exactly as before.
+    const entries = all.filter((e) => !e.detail);
+    if (entries.length === 0) continue;
     const total = round2(entries.reduce((a, e) => a + Number(e.hours || 0), 0));
     if (total <= EPS) continue;
 

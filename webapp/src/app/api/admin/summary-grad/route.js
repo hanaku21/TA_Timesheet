@@ -5,6 +5,7 @@ import { getActiveTerm } from "@/lib/term";
 import { entryCost, entryHours } from "@/lib/calc";
 import { selectAll } from "@/lib/selectAll";
 import { readSignatories } from "@/lib/signatories";
+import { computeClaims, loadFrozenMap } from "@/lib/scholarshipClaims";
 import { buildTotalsWorkbook } from "@/lib/buildGradTotalsXlsx";
 
 export const runtime = "nodejs";
@@ -40,25 +41,8 @@ export async function GET(req) {
   if (subsRes.error) return NextResponse.json({ error: "submissions: " + subsRes.error.message }, { status: 500 });
 
   const round2 = (n) => Math.round(n * 100) / 100;
-  const roundHalf = (n) => Math.round(n * 2) / 2;
   const RATE = Number(cfgRes.data?.[0]?.value) || 50;
   const confirmed = new Set((subsRes.data || []).map((x) => `${x.user_id}|${x.section_id}|${x.month}`));
-
-  // frozen snapshots for ทุน ป.ตรี (optional column, migration 007)
-  const frozen = {}; // uid|sid|month -> { hours, money }
-  try {
-    const { data } = await supabase
-      .from("submissions").select("user_id, section_id, month, frozen_rows")
-      .eq("term", term).not("frozen_rows", "is", null);
-    (data || []).forEach((x) => {
-      if (Array.isArray(x.frozen_rows) && x.frozen_rows.length) {
-        frozen[`${x.user_id}|${x.section_id}|${x.month}`] = {
-          hours: round2(x.frozen_rows.reduce((a, r) => a + Number(r.hours || 0), 0)),
-          money: round2(x.frozen_rows.reduce((a, r) => a + Number(r.money || 0), 0)),
-        };
-      }
-    });
-  } catch { /* column missing -> compute from entries */ }
 
   const gradBy = {}; // uid -> { user, hours, days, money }
   const schPool = {}; // uid|sid|month -> { user, billedHours, days }
@@ -83,10 +67,17 @@ export async function GET(req) {
       schPool[key].days += 1;
     }
   });
-  // ทุน ป.ตรี: convert per (user, section, month) like the admin overview, then add up per person
+  // ทุน ป.ตรี: ยอดเบิก per (user, section, month) by the shared rule, then add up per person.
+  // The rule needs every entry of the term (also unconfirmed ones) to know which month is the latest.
+  const claims = computeClaims(
+    (entriesRes.data || []).filter((e) => e.user && e.section && e.user.employment_type === "SCHOLARSHIP")
+      .map((e) => ({ uid: e.user.id, sid: e.section.id, month: e.work_date.slice(0, 7), cost: entryCost(e.section, e) })),
+    await loadFrozenMap(supabase, term),
+    RATE
+  );
   const ugBy = {};
   Object.entries(schPool).forEach(([key, p]) => {
-    const conv = frozen[key] || { hours: roundHalf(p.billedHours), money: round2(roundHalf(p.billedHours) * RATE) };
+    const conv = claims[key] || { hours: 0, money: 0 };
     if (!ugBy[p.user.id]) ugBy[p.user.id] = { user: p.user, hours: 0, days: 0, money: 0 };
     const b = ugBy[p.user.id];
     b.hours = round2(b.hours + conv.hours);

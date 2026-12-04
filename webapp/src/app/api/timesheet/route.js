@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { getSupabase } from "@/lib/supabase";
 import { getSession } from "@/lib/auth";
 import { costPerDay, isModule, entryCost, entryHours, toRate } from "@/lib/calc";
+import { loadUserClaims } from "@/lib/scholarshipClaims";
 import { getActiveTerm } from "@/lib/term";
 
 // GET /api/timesheet  (returns ALL of the user's entries; client filters by month)
@@ -78,6 +79,12 @@ export async function GET(req) {
     curriculum_ids: (b.blackout_curricula || []).map((c) => c.curriculum_id),
   }));
 
+  // ทุน ป.ตรี: what each section-month can claim (shared rule; latest month settles the term)
+  let claims = null;
+  if (session.emp === "SCHOLARSHIP") {
+    try { claims = await loadUserClaims(supabase, uid, term.code, scholarshipRate); } catch { claims = null; }
+  }
+
   return NextResponse.json({
     sections,
     entries: entries || [],
@@ -85,6 +92,7 @@ export async function GET(req) {
     submissions: (subsRes.data || []).map((s) => ({ month: s.month, section_id: s.section_id })), // confirmed (frozen) section-months
     semester: { start: term.start_date, end: term.end_date, label: term.code },
     scholarshipRate, // ทุน ป.ตรี: claimable amount = pooled hours at this rate (rounded 0.5 h)
+    claims, // ทุน ป.ตรี: { "sectionId|YYYY-MM": { hours, money, real, settled } } — ยอดเบิก per month
   });
 }
 

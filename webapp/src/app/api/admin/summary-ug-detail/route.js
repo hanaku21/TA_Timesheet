@@ -5,6 +5,7 @@ import { getActiveTerm } from "@/lib/term";
 import { entryCost, entryHours } from "@/lib/calc";
 import { selectAll } from "@/lib/selectAll";
 import { readSignatories } from "@/lib/signatories";
+import { computeClaims, loadFrozenMap } from "@/lib/scholarshipClaims";
 import { buildUgDetailWorkbook } from "@/lib/buildUgDetailXlsx";
 
 export const runtime = "nodejs";
@@ -38,27 +39,11 @@ export async function GET(req) {
   if (subsRes.error) return NextResponse.json({ error: "submissions: " + subsRes.error.message }, { status: 500 });
 
   const round2 = (n) => Math.round(n * 100) / 100;
-  const roundHalf = (n) => Math.round(n * 2) / 2;
   const RATE = Number(cfgRes.data?.[0]?.value) || 50;
   const confirmed = new Set((subsRes.data || []).map((x) => `${x.user_id}|${x.section_id}|${x.month}`));
 
-  // frozen document rows (optional column, migration 007)
-  const frozen = {}; // uid|sid|month -> { hours, money, days }
-  try {
-    const { data } = await supabase
-      .from("submissions").select("user_id, section_id, month, frozen_rows")
-      .eq("term", term).not("frozen_rows", "is", null);
-    (data || []).forEach((x) => {
-      if (Array.isArray(x.frozen_rows) && x.frozen_rows.length) {
-        frozen[`${x.user_id}|${x.section_id}|${x.month}`] = {
-          hours: round2(x.frozen_rows.reduce((a, r) => a + Number(r.hours || 0), 0)),
-          money: round2(x.frozen_rows.reduce((a, r) => a + Number(r.money || 0), 0)),
-          days: new Set(x.frozen_rows.map((r) => r.work_date)).size,
-        };
-      }
-    });
-  } catch { /* column missing */ }
-
+  // frozen documents (for "วันในเอกสาร") + ยอดเบิก by the shared rule
+  const frozen = await loadFrozenMap(supabase, term);
   const units = {}; // uid|sid|month -> accumulators
   const byUser = {};
   (entriesRes.data || []).forEach((e) => {
@@ -66,7 +51,7 @@ export async function GET(req) {
     const month = e.work_date.slice(0, 7);
     const key = `${e.user.id}|${e.section.id}|${month}`;
     if (!units[key]) {
-      units[key] = { uid: e.user.id, month, section: e.section, days: 0, hours: 0, cost: 0, billed: 0 };
+      units[key] = { uid: e.user.id, month, section: e.section, days: 0, hours: 0, cost: 0, costs: [] };
       byUser[e.user.id] = byUser[e.user.id] || { user: e.user, keys: [] };
       byUser[e.user.id].keys.push(key);
     }
@@ -75,8 +60,14 @@ export async function GET(req) {
     u.days += 1;
     u.hours = round2(u.hours + entryHours(e.section, e));
     u.cost = round2(u.cost + c);
-    u.billed = round2(u.billed + round2(c / RATE));
+    u.costs.push(c);
   });
+
+  const claims = computeClaims(
+    Object.entries(units).flatMap(([key, u]) => u.costs.map((cost) => ({ uid: u.uid, sid: u.section.id, month: u.month, cost }))),
+    frozen,
+    RATE
+  );
 
   // how many sections does each course have (for the "ตอน" label, like F-07)
   const secCount = {};
@@ -92,8 +83,8 @@ export async function GET(req) {
       const rows = keys.map((key) => {
         const u = units[key];
         const fz = frozen[key];
-        const convHours = fz ? fz.hours : roundHalf(u.billed);
-        const convMoney = fz ? fz.money : round2(convHours * RATE);
+        const convHours = claims[key]?.hours ?? 0;
+        const convMoney = claims[key]?.money ?? 0;
         const code = u.section.course?.code || "";
         const label = secCount[code]?.size > 1 ? `${code} ตอน ${u.section.section}` : code;
         return {

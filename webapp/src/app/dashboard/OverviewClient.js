@@ -91,10 +91,18 @@ export default function OverviewClient({ employmentType, name }) {
       const billed = es.reduce((a, e) => r2(a + r2(entryCost(s, e) / RATE)), 0);
       return r2((Math.round(billed * 2) / 2) * RATE);
     };
+    // server-computed ยอดเบิก per section-month (nearest 0.5 h per month; the latest month
+    // settles the term rounded down; confirmed months keep their frozen amount)
+    const claims = isSch ? data?.claims : null;
+    const claimOf = (s, m) => {
+      if (!claims) return null;
+      const keys = Object.keys(claims).filter((k) => k.startsWith(`${s.id}|`) && (m == null || k === `${s.id}|${m}`));
+      return r2(keys.reduce((a, k) => a + (claims[k].money || 0), 0));
+    };
     const list = sections.map((s) => {
       const all = entries.filter((e) => String(e.section_id) === String(s.id));
-      const used = sumClaim(s, all);
-      const thisMonth = sumClaim(s, all.filter((e) => e.work_date.slice(0, 7) === month));
+      const used = claims ? claimOf(s, null) : sumClaim(s, all);
+      const thisMonth = claims ? claimOf(s, month) : sumClaim(s, all.filter((e) => e.work_date.slice(0, 7) === month));
       const budget = s.expected_cost == null ? null : Number(s.expected_cost);
       const remaining = budget == null ? null : Math.round((budget - used) * 100) / 100;
       const perDay = costPerDay(s);
@@ -105,7 +113,7 @@ export default function OverviewClient({ employmentType, name }) {
       return { s, budget, used, thisMonth, remaining, moreDays, moreHours, days: all.length };
     });
     return list.sort((a, b) => (a.s.course?.code || "").localeCompare(b.s.course?.code || ""));
-  }, [sections, entries, month, employmentType, data?.scholarshipRate]);
+  }, [sections, entries, month, employmentType, data?.scholarshipRate, data?.claims]);
   const budgetTotal = useMemo(() => {
     const t = { budget: 0, used: 0, thisMonth: 0, remaining: 0, noBudget: 0 };
     budgets.forEach((b) => {

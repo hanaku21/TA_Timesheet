@@ -1,4 +1,5 @@
 import { computeDisplayRows } from "@/lib/buildTimesheetXlsx";
+import { loadUserClaims, poolHoursForMonth } from "@/lib/scholarshipClaims";
 
 // ทุน ป.ตรี (SCHOLARSHIP) document rows are redistributed at export time, so
 // their dates can shift if another section or the pay config changes. When a
@@ -32,7 +33,7 @@ export async function fetchFrozenRows(supabase, userId, term, month) {
 
 // Compute a user's full redistributed display rows for a month (same inputs the
 // export routes use). Used at confirm time to snapshot one section.
-export async function computeUserDisplayRows(supabase, user, term, month) {
+export async function computeUserDisplayRows(supabase, user, term, month, sectionId = null) {
   const [yy, mm] = month.split("-").map(Number);
   const monthStart = `${month}-01`;
   const monthEnd = new Date(Date.UTC(yy, mm, 0)).toISOString().slice(0, 10);
@@ -73,5 +74,10 @@ export async function computeUserDisplayRows(supabase, user, term, month) {
     maxHours: Number(kv.scholarship_max_hours) || 8,
   };
 
+  if (user.employment_type === "SCHOLARSHIP") {
+    // settle against the other confirmed months; the unit being confirmed is recomputed
+    const skip = sectionId != null ? [{ section_id: sectionId, month }] : [];
+    payConfig.poolHours = poolHoursForMonth(await loadUserClaims(supabase, user.id, term, payConfig.rate, skip), month);
+  }
   return computeDisplayRows({ user, rows: rows || [], month, blackouts: blk, payConfig });
 }
