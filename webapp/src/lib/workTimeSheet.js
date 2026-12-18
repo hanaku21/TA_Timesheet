@@ -188,7 +188,12 @@ export function singleInstructor(displayRows) {
     const n = raw.replace(/\s+/g, " ");
     if (!names.includes(n)) names.push(n);
   });
-  return !several && names.length === 1 ? names[0] : null;
+  if (several || names.length !== 1) return null;
+  // "อาจารย์พิเศษ" in the instructor field is a placeholder, not a person's name: leave the
+  // dotted blank so the name can be written by hand. (A real name after the words is kept.)
+  const rest = names[0].replace(/อาจารย์\s*พิเศษ|อ\.\s*พิเศษ/g, "").replace(/[\s\d().\-]/g, "");
+  if (rest.length === 0) return null;
+  return names[0];
 }
 
 // Text for the "(........)" line under "For Instructor" (Work time sheet).
